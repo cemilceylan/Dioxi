@@ -16,7 +16,6 @@
 
 #include "aht20.h"
 #include "api_client.h"
-#include "firebase.h"
 #include "measurement.h"
 #include "measurement_average.h"
 #include "scd4x.h"
@@ -28,6 +27,9 @@ MeasurementAverage uploadAverage;
 
 uint32_t lastMeasurementMs = 0;
 uint32_t lastUploadMs = 0;
+uint32_t lastCo2Ms = 0;          // last time the SCD4x delivered a value
+uint32_t lastWiFiAttemptMs = 0;
+uint8_t failedUploads = 0;       // failed uploads in a row
 
 void startSensors() {
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
@@ -48,8 +50,18 @@ void startSensors() {
 }
 
 void connectOnline() {
-  connectWiFi(ssid, pw);
-  //firebaseLogin(apiKey, eMail, pwd);
+  lastWiFiAttemptMs = millis();
+  connectWiFi(ssid, pw, WIFI_CONNECT_TIMEOUT_MS);
+}
+
+// While the connection is lost, tries again every WIFI_RETRY_INTERVAL_MS.
+// Each attempt blocks for at most WIFI_CONNECT_TIMEOUT_MS, so loop() keeps running.
+void reconnectWiFiIfNeeded() {
+  if (isWiFiConnected() || millis() - lastWiFiAttemptMs < WIFI_RETRY_INTERVAL_MS) {
+    return;
+  }
+  Serial.println("WiFi lost, reconnecting...");
+  connectOnline();
 }
 
 Measurement takeMeasurement(bool co2Ready) {
@@ -59,6 +71,7 @@ Measurement takeMeasurement(bool co2Ready) {
   if (!m.hasClimate) {
     Serial.print("AHT20: ");
     Serial.println(climateSensor.lastError());
+    climateSensor.begin();  // reloads the calibration in case the sensor lost power
   }
 
   if (co2Ready) {
@@ -98,9 +111,47 @@ void printMeasurement(const Measurement& m) {
   }
 }
 
-// Sends the mean of all measurements since the last upload, every UPLOAD_INTERVAL_MS.
+// After a brief power loss the SCD4x wakes up idle and delivers nothing.
+// No value for CO2_TIMEOUT_MS -> start its periodic measurement again.
+void restartCo2SensorIfSilent() {
+  if (millis() - lastCo2Ms < CO2_TIMEOUT_MS) {
+    return;
+  }
+  Serial.print("SCD4x: no value for ");
+  Serial.print(CO2_TIMEOUT_MS / 1000);
+  Serial.println(" s, restarting measurement");
+  if (!co2Sensor.begin()) {
+    Serial.print("SCD4x: ");
+    Serial.println(co2Sensor.lastError());
+  }
+  lastCo2Ms = millis();  // give it another CO2_TIMEOUT_MS before the next attempt
+}
+
+// Measures as soon as the SCD4x has a new value (every 5 s),
+// or after MAX_MEASUREMENT_INTERVAL_MS at the latest.
+void measureIfDue() {
+  bool co2Ready = co2Sensor.isDataReady();
+  bool intervalOver = millis() - lastMeasurementMs >= MAX_MEASUREMENT_INTERVAL_MS;
+  if (!co2Ready && !intervalOver) {
+    return;
+  }
+  lastMeasurementMs = millis();
+
+  Measurement m = takeMeasurement(co2Ready);
+  if (m.hasCo2) {
+    lastCo2Ms = millis();
+  }
+  printMeasurement(m);
+  //printWiFiStatus();
+  Serial.println("------------------");
+
+  uploadAverage.add(m);
+}
+
+// Every UPLOAD_INTERVAL_MS: sends the mean of all measurements since the last upload.
+// After MAX_FAILED_UPLOADS failures in a row the ESP restarts itself.
 void uploadIfDue() {
-  if (uploadAverage.isEmpty() || millis() - lastUploadMs < UPLOAD_INTERVAL_MS) {
+  if (millis() - lastUploadMs < UPLOAD_INTERVAL_MS) {
     return;
   }
   lastUploadMs = millis();
@@ -110,9 +161,22 @@ void uploadIfDue() {
 
   if (sendMeasurement(mean)) {
     Serial.println("Upload: sent");
-  } else {
-    Serial.print("Upload: ");
-    Serial.println(apiClientLastError());
+    failedUploads = 0;
+    return;
+  }
+
+  failedUploads++;
+  Serial.print("Upload failed (");
+  Serial.print(failedUploads);
+  Serial.print("/");
+  Serial.print(MAX_FAILED_UPLOADS);
+  Serial.print("): ");
+  Serial.println(apiClientLastError());
+
+  if (failedUploads >= MAX_FAILED_UPLOADS) {
+    Serial.println("Too many failed uploads, restarting the ESP");
+    Serial.flush();
+    ESP.restart();
   }
 }
 
@@ -121,29 +185,13 @@ void setup() {
   startSensors();
   connectOnline();
   configureApiClient(serviceLocation, DEVICE_ID, serviceApiKey);
+  lastCo2Ms = millis();  // the first CO2 value comes about 5 s after begin()
 }
 
 void loop() {
-  if (!isWiFiConnected()) {
-    Serial.println("WiFi Lost! Reconnecting...");
-    connectOnline();
-  }
-
-  // Measure as soon as the SCD4x has a new value (every 5 s),
-  // or after MAX_MEASUREMENT_INTERVAL_MS at the latest.
-  bool co2Ready = co2Sensor.isDataReady();
-  bool intervalOver = millis() - lastMeasurementMs >= MAX_MEASUREMENT_INTERVAL_MS;
-  if (!co2Ready && !intervalOver) {
-    delay(POLL_INTERVAL_MS);
-    return;
-  }
-  lastMeasurementMs = millis();
-
-  Measurement m = takeMeasurement(co2Ready);
-  printMeasurement(m);
-  //printWiFiStatus();
-  Serial.println("------------------");
-
-  uploadAverage.add(m);
+  reconnectWiFiIfNeeded();
+  restartCo2SensorIfSilent();
+  measureIfDue();
   uploadIfDue();
+  delay(POLL_INTERVAL_MS);
 }

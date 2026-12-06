@@ -20,10 +20,21 @@ void printSignalQuality(int rssi) {
 
 }  // namespace
 
-void connectWiFi(const char* ssid, const char* password) {
+bool connectWiFi(const char* ssid, const char* password, uint32_t timeoutMs) {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();  // drop a half-finished attempt, a new begin() can get stuck on it
   WiFi.begin(ssid, password);
 
+  uint32_t startMs = millis();
   while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - startMs >= timeoutMs) {
+      Serial.print("Wifi: no connection to ");
+      Serial.print(ssid);
+      Serial.print(" after ");
+      Serial.print(timeoutMs / 1000);
+      Serial.println(" s, trying again later");
+      return false;
+    }
     Serial.print("Wifi connecting to ");
     Serial.print(ssid);
     Serial.print(" with Status ");
@@ -34,6 +45,7 @@ void connectWiFi(const char* ssid, const char* password) {
 
   Serial.print("Connected to Wifi ");
   Serial.println(ssid);
+  return true;
 }
 
 bool isWiFiConnected() {

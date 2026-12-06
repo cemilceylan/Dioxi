@@ -10,7 +10,7 @@ namespace {
 const char* const API_PATH      = "/api/v1/devices/";
 const char* const READINGS_PATH = "/readings";
 
-const uint32_t TIMEOUT_MS   = 5000;  // connect and read. keeps loop() from hanging
+const uint32_t TIMEOUT_MS   = 15000;  // connect and read. keeps loop() from hanging
 const int      HTTP_CREATED = 201;
 
 const char* baseUrl_   = "";
